@@ -594,12 +594,58 @@ def cmd_session_clear(args: argparse.Namespace) -> None:
     emit_ok({"cleared": True})
 
 
+# ── command: install (self-install — symlink into ~/.local/bin) ──────────────
+
+def cmd_install(args: argparse.Namespace) -> None:
+    """Symlink this script as `pm` into ~/.local/bin (or a custom dir).
+
+    Idempotent — re-run after a plugin update to refresh the symlink at
+    the new versioned path.
+    """
+    me = Path(__file__).resolve()
+    bin_dir = Path(args.dir).expanduser() if args.dir else Path.home() / ".local" / "bin"
+    bin_dir.mkdir(parents=True, exist_ok=True)
+    link = bin_dir / args.name
+
+    if link.exists() or link.is_symlink():
+        link.unlink()
+    link.symlink_to(me)
+    os.chmod(me, 0o755)
+
+    in_path = any(Path(p).resolve() == bin_dir.resolve() for p in os.environ.get("PATH", "").split(os.pathsep))
+    needs_setup = not CONFIG_PATH.exists()
+
+    text_lines = [f"✔ symlinked {link} → {me}"]
+    if not in_path:
+        text_lines += [
+            f"⚠ {bin_dir} is not on PATH. Add this to your shell rc:",
+            f'    export PATH="{bin_dir}:$PATH"',
+        ]
+    text_lines.append(
+        "Next: run `pm setup` (or ask Claude to log a task — it'll set you up)."
+        if needs_setup
+        else "Next: run `pm whoami --text` to verify."
+    )
+
+    emit_ok({
+        "linked_at": str(link),
+        "target": str(me),
+        "in_path": in_path,
+        "needs_setup": needs_setup,
+    }, text="\n".join(text_lines), as_text=args.text)
+
+
 # ── argparse ─────────────────────────────────────────────────────────────────
 
 def build_parser() -> argparse.ArgumentParser:
-    p = argparse.ArgumentParser(prog="pm", description="Magentic PM tracker CLI")
+    p = argparse.ArgumentParser(prog="pm", description="Magentic PM sync CLI")
     p.add_argument("--text", action="store_true", help="human-readable output (default is JSON)")
     sub = p.add_subparsers(dest="cmd", required=True)
+
+    sp = sub.add_parser("install", help="symlink this script as `pm` into ~/.local/bin (or --dir)")
+    sp.add_argument("--dir", help="target directory (default: ~/.local/bin)")
+    sp.add_argument("--name", default="pm", help="symlink name (default: pm)")
+    sp.set_defaults(fn=cmd_install)
 
     sp = sub.add_parser("setup", help="auth setup (interactive by default; use --non-interactive for Claude/CI)")
     sp.add_argument("--non-interactive", action="store_true", help="skip TTY prompts; use --base-url / --email / --api-key (or env vars)")

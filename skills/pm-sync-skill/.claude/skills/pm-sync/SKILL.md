@@ -53,8 +53,13 @@ You don't need to remember it — find it on the fly:
 PM_PY="$(find ~/.claude/plugins/cache/magentic-skills -name pm.py -path '*/pm-sync/*' 2>/dev/null | head -1)"
 ```
 
-If the user has run `install.sh`, there is also a `pm` shim on PATH at
-`~/.local/bin/pm`. Prefer `pm` if it exists, otherwise use `$PM_PY`.
+If the user has run `pm install` (or `install.sh`), there is also a `pm`
+shim on PATH at `~/.local/bin/pm`. Prefer `pm` if it exists, otherwise use
+`$PM_PY`.
+
+If the user asks for "a `pm` command on my shell" or anything similar,
+run `python3 "$PM_PY" --text install` — it self-symlinks to `~/.local/bin/pm`
+and reports whether `~/.local/bin` is on PATH.
 
 ## First-run check
 

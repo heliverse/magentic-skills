@@ -33,19 +33,19 @@ Stored at `~/.config/magentic-pm/config.json` (`0600`).
 
 ### Optional: get a `pm` shell command
 
-If you want to also run the CLI yourself from any terminal (not just via
-Claude), run the post-install helper once:
+If you want to run the CLI yourself from any terminal (not just via Claude),
+the script can self-install — no download needed since the plugin is already
+on disk:
 
 ```bash
-bash <(curl -fsSL https://raw.githubusercontent.com/MagenticIn/magentic-skills/main/skills/pm-sync-skill/install.sh)
+python3 "$(find ~/.claude/plugins/cache/magentic-skills -name pm.py -path '*/pm-sync/*' | head -1)" install
 ```
 
-It will:
-1. find the installed `pm.py` under `~/.claude/plugins/cache/magentic-skills/`
-2. symlink it to `~/.local/bin/pm`
-3. run setup if you haven't already
+That symlinks `pm.py` to `~/.local/bin/pm` and tells you if `~/.local/bin`
+isn't on PATH. After that, `pm whoami --text` works from any shell.
 
-After that, `pm whoami --text` works from any shell.
+Re-run after a plugin update to refresh the symlink at the new versioned
+path.
 
 ---
 

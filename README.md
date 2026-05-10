@@ -16,8 +16,8 @@ The skill is now active. The first time you ask Claude to do something
 PM-related, it will notice you haven't configured PM and walk you through
 setup in chat — no path-hunting required.
 
-Want a `pm` command on your shell PATH too (optional)? Each skill ships an
-`install.sh` for that. See per-skill READMEs.
+Want a `pm` command on your shell PATH too (optional)? The CLI can
+self-install — see the per-skill README.
 
 ## Skills
 
