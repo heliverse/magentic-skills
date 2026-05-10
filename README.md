@@ -3,19 +3,21 @@
 Internal **Claude Code skills** for Magentic AI engineers. One repo, multiple
 skills — each is a small, installable Claude plugin.
 
-## Install everything
+## Install
 
-```bash
-# In Claude Code
+In Claude Code, two commands and you're done:
+
+```
 /plugin marketplace add MagenticIn/magentic-skills
-```
-
-Then pick the skills you want:
-
-```bash
 /plugin install pm-sync-skill@magentic-skills
-/reload-plugins
 ```
+
+The skill is now active. The first time you ask Claude to do something
+PM-related, it will notice you haven't configured PM and walk you through
+setup in chat — no path-hunting required.
+
+Want a `pm` command on your shell PATH too (optional)? Each skill ships an
+`install.sh` for that. See per-skill READMEs.
 
 ## Skills
 

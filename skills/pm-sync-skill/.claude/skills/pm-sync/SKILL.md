@@ -43,26 +43,51 @@ auth, base URL, and a small local state file (active timer + session log).
 
 ---
 
-## Setup (first time, per user)
+## Locating the CLI
 
-The CLI looks for `~/.config/magentic-pm/config.json`. If missing, the user
-needs to run setup once:
+After install, the CLI lives at a versioned path under
+`~/.claude/plugins/cache/magentic-skills/pm-sync-skill/<version>/.claude/skills/pm-sync/scripts/pm.py`.
+You don't need to remember it — find it on the fly:
 
 ```bash
-python3 ~/.claude/plugins/cache/magentic-skills/pm-sync-skill/<version>/.claude/skills/pm-sync/scripts/pm.py setup
+PM_PY="$(find ~/.claude/plugins/cache/magentic-skills -name pm.py -path '*/pm-sync/*' 2>/dev/null | head -1)"
 ```
 
-(or wherever the plugin is installed — `find ~/.claude/plugins -name pm.py` if
-you need to find it.) Setup asks for:
+If the user has run `install.sh`, there is also a `pm` shim on PATH at
+`~/.local/bin/pm`. Prefer `pm` if it exists, otherwise use `$PM_PY`.
 
-- **Base URL** — defaults to `https://pm.apps.magentic.in`
-- **API key** — the org's `INTELLIGENCE_API_KEY` (everyone uses the same one)
-- **Email** — the user's PM account email; used as `X-Acting-As` so activity
-  is attributed to them, not the shared admin
+## First-run check
 
-If the user hasn't done setup yet, **run setup first** before any other
-command. Don't try to coax a key out of them; just instruct them to run
-`pm setup` and paste it once.
+Before any other command, check whether the user is configured:
+
+```bash
+"$PM_PY" whoami 2>/dev/null
+```
+
+If it errors with `not configured` (or you see a 401), the user hasn't done
+setup. **Don't make them run a long path.** Instead:
+
+1. Ask them in chat for the three values (or for any they haven't already
+   shared):
+   - **Email** they sign in to PM with
+   - **API key** — the org's `INTELLIGENCE_API_KEY` (ask in #eng if they
+     don't have it)
+   - **Base URL** (defaults to `https://pm.apps.magentic.in`, only needed if
+     they're hitting a custom env)
+2. Run setup non-interactively so no TTY is needed:
+
+```bash
+"$PM_PY" setup --non-interactive \
+  --email "<email>" \
+  --api-key "<key>" \
+  [--base-url "<url>"]
+```
+
+3. Verify with `"$PM_PY" whoami --text` and report the result back.
+
+Env-var alternative — if the user already has `MAGENTIC_PM_EMAIL` /
+`MAGENTIC_PM_API_KEY` exported, `pm setup --non-interactive` picks them up
+without flags.
 
 ---
 

@@ -4,67 +4,74 @@ Claude Code skill that syncs the **Magentic PM** project at
 [`pm.apps.magentic.in`](https://pm.apps.magentic.in) with what you're doing in
 Claude Code.
 
-## What it does
+Find / create / update tasks, start & stop timers, log notes — all from
+inside Claude Code. Activity is attributed to the calling user via
+`X-Acting-As`.
 
-- find / create / update tasks (fuzzy-search first, no duplicates)
-- start / stop timers
-- log notes as you work; on `pm timer-stop --comment` they're posted on the
-  task as a single tidy comment
-- proposes status changes — never auto-marks "done" without you
+---
 
-All actions are attributed to **the calling user** via an `X-Acting-As: <email>`
-header. The shared org `INTELLIGENCE_API_KEY` does the auth, the email does
-the identity.
+## Quick install
 
-## Install
+### One-step (recommended)
 
-```bash
-# In Claude Code
+In Claude Code:
+
+```
 /plugin marketplace add MagenticIn/magentic-skills
 /plugin install pm-sync-skill@magentic-skills
-/reload-plugins
 ```
 
-## Configure
-
-```bash
-python3 ~/.claude/plugins/cache/magentic-skills/pm-sync-skill/<version>/.claude/skills/pm-sync/scripts/pm.py setup
-```
+That's it. The skill is now active. **You don't have to do anything else** —
+the next time you ask Claude to log a task / start a timer / etc., Claude
+will notice you haven't configured PM yet and walk you through it in chat.
 
 You'll be asked for:
-
-| Prompt | What |
-|---|---|
-| Base URL | `https://pm.apps.magentic.in` |
-| Your PM email | the email you sign in to PM with |
-| API key | the org's `INTELLIGENCE_API_KEY` (ask in #eng) |
+- your **PM email**
+- the org's **API key** (`INTELLIGENCE_API_KEY` — ask in #eng)
 
 Stored at `~/.config/magentic-pm/config.json` (`0600`).
 
-### Optional: alias `pm`
+### Optional: get a `pm` shell command
+
+If you want to also run the CLI yourself from any terminal (not just via
+Claude), run the post-install helper once:
 
 ```bash
-alias pm='python3 ~/.claude/plugins/cache/magentic-skills/pm-sync-skill/0.1.0/.claude/skills/pm-sync/scripts/pm.py'
+bash <(curl -fsSL https://raw.githubusercontent.com/MagenticIn/magentic-skills/main/skills/pm-sync-skill/install.sh)
 ```
+
+It will:
+1. find the installed `pm.py` under `~/.claude/plugins/cache/magentic-skills/`
+2. symlink it to `~/.local/bin/pm`
+3. run setup if you haven't already
+
+After that, `pm whoami --text` works from any shell.
+
+---
 
 ## Use it
 
-The skill activates automatically when:
-- you describe new work → propose `pm timer-start` (and `pm create-task` if no
-  matching task)
-- you finish work → propose `pm timer-stop --comment`, then suggest a status
-  change
-- you mention a fix in passing → quietly `pm log` it
-- you ask "what's on my plate?" → `pm tasks --mine`
+Just talk to Claude. The skill activates automatically when you:
+
+- describe new work → Claude proposes `pm timer-start` (and `pm create-task`
+  if no matching task exists)
+- finish work → Claude proposes `pm timer-stop --comment` and suggests a
+  status change
+- mention a fix in passing → Claude logs it to the session log
+- ask "what's on my plate?" → `pm tasks --mine`
 
 You can also drive it explicitly: *"create a task in Magentic PM for the
 date-picker fix"*, *"stop my timer and post the comment"*, *"find any task
 about scroll jitter"*.
 
+---
+
 ## CLI reference
 
+`pm` (after `install.sh`) or `python3 <pm.py path>`:
+
 ```bash
-pm setup                                              # interactive
+pm setup [--non-interactive --email ... --api-key ... --base-url ...]
 pm whoami --text
 pm projects --text
 pm tasks --mine --text
@@ -81,6 +88,8 @@ pm session show --text
 
 Every command emits JSON by default; pass `--text` for human-readable.
 
+---
+
 ## Server side
 
 Auth is in `magentic-pm/apps/server/src/middleware/requireAuth.ts`:
@@ -93,22 +102,27 @@ X-Acting-As: <user-email>                  # optional; resolves to that user,
 
 No new endpoints — the skill drives the same `/api/...` routes the web app uses.
 
+---
+
 ## Files
 
 ```
 skills/pm-sync-skill/
-├── README.md                           ← this file
+├── README.md                          ← this file
+├── install.sh                         ← optional: get a `pm` command on PATH
 ├── .claude-plugin/
-│   └── plugin.json                     ← plugin metadata
+│   └── plugin.json                    ← plugin metadata
 └── .claude/
     └── skills/
         └── pm-sync/
-            ├── SKILL.md                ← when to fire / how to think
+            ├── SKILL.md               ← what Claude sees / when to fire
             └── scripts/
-                └── pm.py               ← zero-deps Python 3 CLI
+                └── pm.py              ← zero-deps Python 3 CLI
 ```
 
 Local state: `~/.config/magentic-pm/config.json` + `session.json`.
+
+---
 
 ## Roadmap
 

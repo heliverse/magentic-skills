@@ -92,7 +92,13 @@ def _config() -> dict[str, str]:
     return cfg
 
 
-def _request(method: str, path: str, *, body: Any = None, query: dict | None = None) -> Any:
+def _request(method: str, path: str, *, body: Any = None, query: dict | None = None, quiet: bool = False) -> Any:
+    """Make an HTTP request to the PM API.
+
+    quiet=True returns None on any error instead of printing JSON + exiting.
+    Use it for best-effort calls (e.g. setup verify) where a failure is
+    informational, not fatal.
+    """
     cfg = _config()
     url = cfg["base_url"].rstrip("/") + path
     if query:
@@ -109,7 +115,7 @@ def _request(method: str, path: str, *, body: Any = None, query: dict | None = N
             "Accept": "application/json",
             "X-API-Key": cfg["api_key"],
             "X-Acting-As": cfg["email"],
-            "User-Agent": "magentic-pm-tracker/0.1.0 (claude-skill)",
+            "User-Agent": "magentic-pm-sync/0.1.0 (claude-skill)",
         },
     )
     try:
@@ -119,6 +125,7 @@ def _request(method: str, path: str, *, body: Any = None, query: dict | None = N
                 return None
             return json.loads(raw)
     except urllib.error.HTTPError as e:
+        if quiet: return None
         try:
             err = json.loads(e.read().decode() or "{}")
             msg = err.get("error") or str(err)
@@ -126,6 +133,7 @@ def _request(method: str, path: str, *, body: Any = None, query: dict | None = N
             msg = str(e)
         emit_err(f"HTTP {e.code} {method} {path} — {msg}", code=2)
     except urllib.error.URLError as e:
+        if quiet: return None
         emit_err(f"network error: {e.reason}", code=3)
 
 
@@ -207,9 +215,45 @@ def _fuzzy_score(query: str, title: str) -> float:
 # ── commands: setup / whoami ─────────────────────────────────────────────────
 
 def cmd_setup(args: argparse.Namespace) -> None:
+    """Configure base URL, email, and API key.
+
+    Two modes:
+      - interactive (default): TTY prompts. Use when a human runs it.
+      - non-interactive: --base-url / --email / --api-key flags + env vars.
+        Use when Claude or a script drives setup so no stdin is needed.
+
+    Env-var fallbacks:
+      MAGENTIC_PM_BASE_URL, MAGENTIC_PM_EMAIL, MAGENTIC_PM_API_KEY
+    """
     _ensure_config_dir()
     existing = _load_json(CONFIG_PATH, {})
-    print("Magentic PM tracker — setup", file=sys.stderr)
+
+    if args.non_interactive:
+        base_url = (args.base_url or os.environ.get("MAGENTIC_PM_BASE_URL")
+                    or existing.get("base_url") or DEFAULT_BASE_URL)
+        email = (args.email or os.environ.get("MAGENTIC_PM_EMAIL")
+                 or existing.get("email", ""))
+        api_key = (args.api_key or os.environ.get("MAGENTIC_PM_API_KEY")
+                   or existing.get("api_key", ""))
+        if not email:
+            emit_err("--email (or MAGENTIC_PM_EMAIL) required for non-interactive setup")
+        if not api_key:
+            emit_err("--api-key (or MAGENTIC_PM_API_KEY) required for non-interactive setup")
+        cfg = {"base_url": base_url, "email": email, "api_key": api_key}
+        _save_json(CONFIG_PATH, cfg, secret=True)
+        # Verify is best-effort — never fail setup just because we can't
+        # reach the server right now.
+        users = _request("GET", "/api/users", quiet=True) or []
+        verified = next((u for u in users if u["email"].lower() == email.lower()), None)
+        print(f"✔ saved config to {CONFIG_PATH}", file=sys.stderr)
+        if verified:
+            print(f"✔ authenticated as {verified['name']} <{verified['email']}>", file=sys.stderr)
+        else:
+            print("⚠ saved, but couldn't verify the user — try `pm whoami` once the network is up", file=sys.stderr)
+        emit_ok({"configured": True, "verified_user": verified})
+        return
+
+    print("Magentic PM sync — setup", file=sys.stderr)
     base_url = input(f"  Base URL [{existing.get('base_url') or DEFAULT_BASE_URL}]: ").strip() \
         or existing.get("base_url") or DEFAULT_BASE_URL
     email = input(f"  Your PM email [{existing.get('email') or ''}]: ").strip() or existing.get("email", "")
@@ -557,7 +601,12 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--text", action="store_true", help="human-readable output (default is JSON)")
     sub = p.add_subparsers(dest="cmd", required=True)
 
-    sub.add_parser("setup", help="interactive auth setup").set_defaults(fn=cmd_setup)
+    sp = sub.add_parser("setup", help="auth setup (interactive by default; use --non-interactive for Claude/CI)")
+    sp.add_argument("--non-interactive", action="store_true", help="skip TTY prompts; use --base-url / --email / --api-key (or env vars)")
+    sp.add_argument("--base-url", help="defaults to https://pm.apps.magentic.in or MAGENTIC_PM_BASE_URL")
+    sp.add_argument("--email", help="your PM account email; or MAGENTIC_PM_EMAIL")
+    sp.add_argument("--api-key", help="shared org INTELLIGENCE_API_KEY; or MAGENTIC_PM_API_KEY")
+    sp.set_defaults(fn=cmd_setup)
     sub.add_parser("whoami", help="verify auth").set_defaults(fn=cmd_whoami)
 
     sub.add_parser("projects", help="list projects").set_defaults(fn=cmd_projects)
