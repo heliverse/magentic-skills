@@ -25,11 +25,16 @@ That's it. The skill is now active. **You don't have to do anything else** —
 the next time you ask Claude to log a task / start a timer / etc., Claude
 will notice you haven't configured PM yet and walk you through it in chat.
 
-You'll be asked for:
-- your **PM email**
-- the org's **API key** (`INTELLIGENCE_API_KEY` — ask in #eng)
+You'll be asked for **just your email** (the address you sign in to PM with).
+The org's API key is **bundled** in the skill, so you don't need to paste
+anything else.
 
 Stored at `~/.config/magentic-pm/config.json` (`0600`).
+
+> **Note for admins** — the bundled key is the org's `INTELLIGENCE_API_KEY`.
+> Repo is private; trust boundary is "anyone with read access to
+> `MagenticIn/magentic-skills`". To rotate, see [Rotating the bundled
+> key](#rotating-the-bundled-key) below.
 
 ### Optional: get a `pm` shell command
 
@@ -124,10 +129,33 @@ Local state: `~/.config/magentic-pm/config.json` + `session.json`.
 
 ---
 
+## Rotating the bundled key
+
+The `INTELLIGENCE_API_KEY` is embedded in `pm.py` as `BUNDLED_API_KEY`.
+When you rotate it on the server, do this:
+
+1. Update `INTELLIGENCE_API_KEY` in the PM server env (Coolify / Docker /
+   wherever) and in 1Password (the canonical copy).
+2. Edit `skills/pm-sync-skill/.claude/skills/pm-sync/scripts/pm.py` —
+   change the value of `BUNDLED_API_KEY`.
+3. Bump the plugin version in:
+   - `skills/pm-sync-skill/.claude-plugin/plugin.json`
+   - `.claude-plugin/marketplace.json` (the `plugins[].version`)
+4. Commit + push.
+5. Tell the org in #eng: *"PM key rotated; run `/plugin update` then
+   `pm setup --non-interactive --email <you>`"* — that re-saves the new
+   key into their local config. (Or they can delete
+   `~/.config/magentic-pm/config.json` and Claude will re-init on next
+   call.)
+
+If you ever leak the key (laptop theft, repo gone public, etc.), rotate
+the same way — old key stops working as soon as you replace
+`INTELLIGENCE_API_KEY` on the server.
+
 ## Roadmap
 
 - [ ] Per-user PATs instead of the shared key (`pm token` + small server
-      endpoint)
+      endpoint). Removes the rotation burden.
 - [ ] `pm session push` for cross-task session summaries
 - [ ] Auto-detect "done" signals (PR opened, tests pass)
 - [ ] MCP wrapper so Cursor / Codex can drive the same skill

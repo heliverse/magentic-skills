@@ -32,6 +32,29 @@ SESSION_PATH = CONFIG_DIR / "session.json"
 
 DEFAULT_BASE_URL = "https://pm.apps.magentic.in"
 
+# ── bundled credentials ─────────────────────────────────────────────────────
+# The org's INTELLIGENCE_API_KEY is embedded here so users don't have to paste
+# it during setup. Repo is private — trust boundary is "anyone with read
+# access to MagenticIn/magentic-skills".
+#
+# Rotating the key:
+#   1. Update INTELLIGENCE_API_KEY in the PM server env (1Password too).
+#   2. Replace BUNDLED_API_KEY below.
+#   3. Bump the plugin version in skills/pm-sync-skill/.claude-plugin/plugin.json
+#      and the marketplace.json. Push.
+#   4. People run /plugin update (or it auto-updates) and run setup again
+#      (or just delete ~/.config/magentic-pm/config.json — next call will
+#      re-init from the bundled key).
+#
+# Empty string means "no bundled key" — setup will require the user to
+# paste one. That's the right state for forks / public mirrors.
+BUNDLED_API_KEY = ""  # ← replace with the actual INTELLIGENCE_API_KEY before publishing
+
+
+def _bundled_api_key() -> str:
+    """Return the embedded org key, or '' if none was baked in."""
+    return (BUNDLED_API_KEY or "").strip()
+
 
 def _ensure_config_dir() -> None:
     CONFIG_DIR.mkdir(parents=True, exist_ok=True)
@@ -233,12 +256,15 @@ def cmd_setup(args: argparse.Namespace) -> None:
                     or existing.get("base_url") or DEFAULT_BASE_URL)
         email = (args.email or os.environ.get("MAGENTIC_PM_EMAIL")
                  or existing.get("email", ""))
+        # Precedence: explicit flag → env var → existing config → bundled key.
+        # The bundled key is the common path for org users; explicit flag
+        # is mainly for testing against a custom env.
         api_key = (args.api_key or os.environ.get("MAGENTIC_PM_API_KEY")
-                   or existing.get("api_key", ""))
+                   or existing.get("api_key", "") or _bundled_api_key())
         if not email:
             emit_err("--email (or MAGENTIC_PM_EMAIL) required for non-interactive setup")
         if not api_key:
-            emit_err("--api-key (or MAGENTIC_PM_API_KEY) required for non-interactive setup")
+            emit_err("no API key — pass --api-key, set MAGENTIC_PM_API_KEY, or replace BUNDLED_API_KEY in pm.py")
         cfg = {"base_url": base_url, "email": email, "api_key": api_key}
         _save_json(CONFIG_PATH, cfg, secret=True)
         # Verify is best-effort — never fail setup just because we can't
@@ -259,13 +285,19 @@ def cmd_setup(args: argparse.Namespace) -> None:
     email = input(f"  Your PM email [{existing.get('email') or ''}]: ").strip() or existing.get("email", "")
     if not email:
         emit_err("email is required", as_text=True)
-    api_key = getpass.getpass(
-        f"  API key (shared org key, hidden) [{'<unchanged>' if existing.get('api_key') else 'required'}]: ",
-    ).strip()
-    if not api_key:
-        api_key = existing.get("api_key", "")
-    if not api_key:
-        emit_err("api_key is required", as_text=True)
+
+    bundled = _bundled_api_key()
+    if bundled and not existing.get("api_key"):
+        # Common path for org users — skip the prompt entirely.
+        print("  API key: using bundled org key", file=sys.stderr)
+        api_key = bundled
+    else:
+        prompt_default = "<unchanged>" if existing.get("api_key") else ("bundled" if bundled else "required")
+        api_key = getpass.getpass(f"  API key (shared org key, hidden) [{prompt_default}]: ").strip()
+        if not api_key:
+            api_key = existing.get("api_key") or bundled
+        if not api_key:
+            emit_err("api_key is required", as_text=True)
 
     cfg = {"base_url": base_url, "email": email, "api_key": api_key}
     _save_json(CONFIG_PATH, cfg, secret=True)
