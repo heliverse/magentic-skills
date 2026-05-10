@@ -36,6 +36,36 @@ Stored at `~/.config/magentic-pm/config.json` (`0600`).
 > `MagenticIn/magentic-skills`". To rotate, see [Rotating the bundled
 > key](#rotating-the-bundled-key) below.
 
+### Optional: show active timer in your Claude Code status bar
+
+If you've installed [claude-dashboard](https://github.com/uppinote20/claude-dashboard)
+(or any other statusLine plugin), one command appends a second line showing
+your active PM task + elapsed time:
+
+```bash
+python3 "$(find ~/.claude/plugins/cache/magentic-skills -name pm.py -path '*/pm-sync/*' | head -1)" install-statusline
+```
+
+This wraps your existing `statusLine.command` in `~/.claude/settings.json` and
+points it at `~/.local/bin/pm-claude-statusline`, which runs the original then
+appends `pm sl` (silent when no timer is active). The original command is
+preserved under `pmSync._originalStatusLineCommand` and a backup of your
+settings.json is saved next to it as `settings.json.pm-sync-backup`.
+
+You'll see something like:
+
+```
+◆ Opus(H) │ 81% │ 815K/1.0M │ $186.31 │ 5h: 11% (3h9m) │ 7d: 30% (4d6h)
+📁 pm (main) │ 🔑 733fada5 │ ⏱ 103h22m │ 🔥 131/min │ Tasks: 13/13
+▶▶ 📂 Internal PM Project · ⏱  pm-sync skill v0.4 (12m)
+```
+
+To revert at any time:
+
+```bash
+pm uninstall-statusline
+```
+
 ### Optional: get a `pm` shell command
 
 If you want to run the CLI yourself from any terminal (not just via Claude),
