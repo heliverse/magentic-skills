@@ -15,6 +15,7 @@ import argparse
 import getpass
 import json
 import os
+import ssl
 import sys
 import time
 import urllib.error
@@ -23,6 +24,38 @@ import urllib.request
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Iterable
+
+
+def _ssl_context() -> ssl.SSLContext:
+    """Build an SSL context that works on macOS Python (which often ships
+    without system root certs).
+
+    Order of preference:
+      1. truststore (3.10+ extra) — uses system keychain on macOS
+      2. certifi — explicit cafile bundle
+      3. Python default — works on Linux / properly-configured macOS
+      4. MAGENTIC_PM_INSECURE=1 — opt-in unverified (last resort, warns)
+    """
+    if os.environ.get("MAGENTIC_PM_INSECURE") == "1":
+        ctx = ssl.create_default_context()
+        ctx.check_hostname = False
+        ctx.verify_mode = ssl.CERT_NONE
+        print("⚠ MAGENTIC_PM_INSECURE=1 — TLS verification disabled", file=sys.stderr)
+        return ctx
+    try:
+        import truststore  # type: ignore
+        return truststore.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+    except ImportError:
+        pass
+    try:
+        import certifi
+        return ssl.create_default_context(cafile=certifi.where())
+    except ImportError:
+        pass
+    return ssl.create_default_context()
+
+
+_SSL = _ssl_context()
 
 # ── paths ────────────────────────────────────────────────────────────────────
 
@@ -48,7 +81,7 @@ DEFAULT_BASE_URL = "https://pm.apps.magentic.in"
 #
 # Empty string means "no bundled key" — setup will require the user to
 # paste one. That's the right state for forks / public mirrors.
-BUNDLED_API_KEY = ""  # ← replace with the actual INTELLIGENCE_API_KEY before publishing
+BUNDLED_API_KEY = "b5870f4ed91234954bcf7630abcefbab788ec18c4a59d7f99ff8274943fbcd4f"  # ← replace with the actual INTELLIGENCE_API_KEY before publishing
 
 
 def _bundled_api_key() -> str:
@@ -142,7 +175,7 @@ def _request(method: str, path: str, *, body: Any = None, query: dict | None = N
         },
     )
     try:
-        with urllib.request.urlopen(req, timeout=20) as resp:
+        with urllib.request.urlopen(req, timeout=20, context=_SSL) as resp:
             raw = resp.read().decode() or ""
             if not raw:
                 return None
