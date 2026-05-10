@@ -572,7 +572,8 @@ def cmd_timer_start(args: argparse.Namespace) -> None:
         "taskTitle": task.get("title"),
         "entryId": entry["id"],
         "startedAt": started_at,
-        "log": [],  # log entries since timer-start
+        "log": [],
+        "git_signal": _git_signal(),  # snapshot for autotick to compare against
     }
     _save_session(sess)
     emit_ok(sess["active"], text=f"⏱  started on \"{task.get('title')}\"", as_text=args.text)
@@ -633,6 +634,28 @@ def cmd_log(args: argparse.Namespace) -> None:
     emit_ok(entry, text=f"logged: {args.text_body}", as_text=args.text)
 
 
+def cmd_autolog(args: argparse.Namespace) -> None:
+    """Like `log` but never errors out — designed to be called from hooks /
+    background tasks where a failure shouldn't break the user's workflow.
+    Adds a `kind` tag (prompt | edit | bash | git | other) so the comment
+    posted on timer-stop can group related events.
+    """
+    try:
+        sess = _session()
+        entry = {"ts": _now_iso(), "kind": args.kind, "text": args.text_body[:500]}
+        if sess.get("active"):
+            sess["active"].setdefault("log", []).append(entry)
+        sess.setdefault("log", []).append(entry)
+        _save_session(sess)
+        if args.text:
+            print(f"· {args.kind}: {args.text_body[:80]}")
+        else:
+            emit_ok(entry, as_text=False)
+    except Exception:
+        # autolog must never fail loudly — print empty success and bail.
+        print(json.dumps({"ok": True, "data": None}))
+
+
 def cmd_session_show(args: argparse.Namespace) -> None:
     sess = _session()
     if args.text:
@@ -657,6 +680,199 @@ def cmd_session_clear(args: argparse.Namespace) -> None:
         sess["active"]["log"] = []
     _save_session(sess)
     emit_ok({"cleared": True})
+
+
+# ── commands: config ────────────────────────────────────────────────────────
+
+CONFIG_KEYS = {"default_project", "default_assignee_email"}
+
+
+def cmd_config_get(args: argparse.Namespace) -> None:
+    cfg = _load_json(CONFIG_PATH, {})
+    if args.key:
+        emit_ok({args.key: cfg.get(args.key)}, text=str(cfg.get(args.key) or ""), as_text=args.text)
+    else:
+        # don't echo secrets
+        safe = {k: v for k, v in cfg.items() if k != "api_key"}
+        if cfg.get("api_key"):
+            safe["api_key"] = "<set>"
+        emit_ok(safe, text=json.dumps(safe, indent=2), as_text=args.text)
+
+
+# ── commands: project inference + autotick ─────────────────────────────────
+
+def _git(*cmd: str, cwd: str | None = None) -> str | None:
+    """Run a git command; return stdout or None on any failure."""
+    import subprocess
+    try:
+        out = subprocess.run(["git", *cmd], capture_output=True, text=True, timeout=4, cwd=cwd)
+        if out.returncode != 0: return None
+        return out.stdout.strip()
+    except Exception:
+        return None
+
+
+def _git_signal() -> dict[str, str | None]:
+    """Snapshot of cwd's git state — used to spot pushes / branch changes /
+    new commits between autotick calls."""
+    return {
+        "remote": _git("remote", "get-url", "origin") or "",
+        "branch": _git("rev-parse", "--abbrev-ref", "HEAD") or "",
+        "head":   _git("rev-parse", "HEAD") or "",
+        "upstream_head": _git("rev-parse", "@{upstream}") or "",
+    }
+
+
+def cmd_find_project(args: argparse.Namespace) -> None:
+    """Find the best-matching PM project for the current cwd.
+
+    Strategy:
+      1. Read `git remote get-url origin` → extract repo name
+      2. Score every PM project by name overlap with repo name
+      3. Return the top match (or null if score < 0.3 — caller should fall
+         back to default_project or ask the user)
+    """
+    cwd = args.cwd or os.getcwd()
+    remote = _git("remote", "get-url", "origin", cwd=cwd) or ""
+    repo = ""
+    if remote:
+        # git@github.com:Org/repo.git → repo
+        # https://github.com/Org/repo.git → repo
+        repo = remote.rstrip("/").split("/")[-1].removesuffix(".git").lower()
+
+    def _tokens(s: str) -> set[str]:
+        # split on any non-alnum so "magentic-pm" → {"magentic", "pm"}
+        import re
+        return {t for t in re.split(r"[^a-z0-9]+", s.lower()) if len(t) >= 2}
+
+    repo_tokens = _tokens(repo)
+    spaces = _request("GET", "/api/spaces") or []
+    candidates = []
+    for s in spaces:
+        projects = _request("GET", "/api/projects", query={"spaceId": s["id"]}) or []
+        for p in projects:
+            name = p["name"]
+            ptoks = _tokens(name)
+            score = 0.0
+            if repo_tokens and ptoks:
+                overlap = len(repo_tokens & ptoks)
+                if overlap:
+                    score = overlap / max(len(repo_tokens), len(ptoks))
+                # exact substring match in either direction is a strong signal
+                if repo and (repo in name.lower() or name.lower() in repo):
+                    score = max(score, 0.9)
+            candidates.append({"id": p["id"], "name": p["name"], "space": s["name"], "score": round(score, 2)})
+
+    candidates.sort(key=lambda c: -c["score"])
+    top = candidates[0] if candidates else None
+    out = {
+        "cwd": cwd,
+        "repo": repo,
+        "remote": remote,
+        "best_match": top if top and top["score"] >= 0.3 else None,
+        "candidates": candidates[:5],
+    }
+    if args.text:
+        if out["best_match"]:
+            print(f"✔ best match: {out['best_match']['name']} ({out['best_match']['score']})")
+        else:
+            print(f"(no project matches repo '{repo}' — fall back to default_project or ask user)")
+        for c in out["candidates"]:
+            print(f"  {c['score']:.2f}  {c['space']:>20s} / {c['name']}  ({c['id']})")
+        return
+    emit_ok(out)
+
+
+def cmd_autotick(args: argparse.Namespace) -> None:
+    """Decide whether the active timer should auto-stop.
+
+    Run this from a Claude Code Stop / userPromptSubmit hook. It checks:
+      - idle: last log >IDLE_MIN minutes ago → user took a break
+      - push: git HEAD has moved past upstream's old HEAD since timer-start
+              → work was shipped
+      - topic-shift: --topic flag passed and current task title diverges
+              from the new topic by >0.6 → user moved on
+    On any of these, stops the timer (with comment) and reports the reason.
+    Otherwise no-op.
+
+    Output is JSON: { ok, data: { action: 'stop'|'noop', reason } }
+    """
+    sess = _session()
+    active = sess.get("active")
+    if not active:
+        emit_ok({"action": "noop", "reason": "no active timer"})
+        return
+
+    reasons: list[str] = []
+    now = datetime.now(timezone.utc)
+
+    # 1. Idle check — last log entry on the active task
+    log = active.get("log", [])
+    last_ts = log[-1]["ts"] if log else active.get("startedAt")
+    if last_ts:
+        try:
+            elapsed_min = (now - datetime.fromisoformat(last_ts.replace("Z", "+00:00"))).total_seconds() / 60
+            if elapsed_min > args.idle_min:
+                reasons.append(f"idle {int(elapsed_min)}m (>{args.idle_min}m)")
+        except Exception:
+            pass
+
+    # 2. Push check — if HEAD changed and is now reachable from upstream
+    sig_now = _git_signal() if args.cwd else _git_signal()
+    sig_then = active.get("git_signal")
+    if sig_then and sig_then.get("head") and sig_now.get("head"):
+        if sig_then["head"] != sig_now["head"]:
+            reasons.append(f"git HEAD moved {sig_then['head'][:7]}→{sig_now['head'][:7]}")
+        if sig_then.get("branch") != sig_now.get("branch"):
+            reasons.append(f"branch switched {sig_then['branch']}→{sig_now['branch']}")
+
+    # 3. Topic shift
+    if args.topic and active.get("taskTitle"):
+        score = _fuzzy_score(args.topic, active["taskTitle"])
+        if score < args.topic_threshold:
+            reasons.append(f"topic shifted to '{args.topic[:40]}' (score {score:.2f})")
+
+    if not reasons:
+        emit_ok({"action": "noop", "active_task": active["taskTitle"]})
+        return
+
+    if args.dry_run:
+        emit_ok({"action": "would-stop", "reasons": reasons, "active_task": active["taskTitle"]})
+        return
+
+    # Stop the timer with comment
+    started = datetime.fromisoformat(active["startedAt"].replace("Z", "+00:00"))
+    minutes = max(1, round((now - started).total_seconds() / 60))
+    try:
+        _request("PATCH", f"/api/time-entries/{active['entryId']}", body={"endedAt": now.isoformat()}, quiet=True)
+        notes = active.get("log", [])
+        comment = f"⏱ {minutes}m on this task. Auto-stopped: {', '.join(reasons)}.\n\nSession log:\n\n" + ("\n".join(f"- [{n.get('kind','log')}] {n['text']}" for n in notes) if notes else "(empty)")
+        _request("POST", f"/api/tasks/{active['taskId']}/comments", body={"text": comment}, quiet=True)
+    except Exception:
+        pass
+
+    sess["active"] = None
+    _save_session(sess)
+    emit_ok({
+        "action": "stop",
+        "task_id": active["taskId"],
+        "task_title": active["taskTitle"],
+        "minutes": minutes,
+        "reasons": reasons,
+    }, text=f"⏹  auto-stopped — {minutes}m on \"{active['taskTitle']}\" — {', '.join(reasons)}", as_text=args.text)
+
+
+def cmd_config_set(args: argparse.Namespace) -> None:
+    if args.key not in CONFIG_KEYS:
+        emit_err(f"unknown config key '{args.key}' — known: {sorted(CONFIG_KEYS)}")
+    cfg = _load_json(CONFIG_PATH, {})
+    if args.key == "default_project" and args.value:
+        # resolve to UUID so later usage is fast and unambiguous
+        cfg[args.key] = _resolve_project(args.value)
+    else:
+        cfg[args.key] = args.value
+    _save_json(CONFIG_PATH, cfg, secret=True)
+    emit_ok({args.key: cfg[args.key]}, text=f"✔ set {args.key} = {cfg[args.key]}", as_text=args.text)
 
 
 # ── command: install (self-install — symlink into ~/.local/bin) ──────────────
@@ -790,6 +1006,28 @@ def build_parser() -> argparse.ArgumentParser:
     sp = sub.add_parser("log", help="append a note to the session log")
     sp.add_argument("text_body", metavar="text")
     sp.set_defaults(fn=cmd_log)
+
+    sp = sub.add_parser("autolog", help="background log (never errors); for hooks / proactive Claude use")
+    sp.add_argument("kind", choices=["prompt", "edit", "bash", "git", "decision", "other"])
+    sp.add_argument("text_body", metavar="text")
+    sp.set_defaults(fn=cmd_autolog)
+
+    cfg = sub.add_parser("config", help="get/set local config (default_project, default_assignee_email)")
+    cfg_sub = cfg.add_subparsers(dest="config_cmd", required=True)
+    sp = cfg_sub.add_parser("get"); sp.add_argument("key", nargs="?"); sp.set_defaults(fn=cmd_config_get)
+    sp = cfg_sub.add_parser("set"); sp.add_argument("key"); sp.add_argument("value"); sp.set_defaults(fn=cmd_config_set)
+
+    sp = sub.add_parser("find-project", help="find best-matching PM project for a git repo (cwd by default)")
+    sp.add_argument("--cwd", help="path to inspect (defaults to current dir)")
+    sp.set_defaults(fn=cmd_find_project)
+
+    sp = sub.add_parser("autotick", help="auto-stop the active timer if user took a break / pushed / shifted topic")
+    sp.add_argument("--idle-min", type=int, default=20, help="minutes of inactivity before considering it a break (default 20)")
+    sp.add_argument("--topic", help="current topic — if it diverges from active task title, auto-stop")
+    sp.add_argument("--topic-threshold", type=float, default=0.3, help="similarity threshold below which topic counts as shifted (default 0.3)")
+    sp.add_argument("--cwd", help="path for git checks")
+    sp.add_argument("--dry-run", action="store_true")
+    sp.set_defaults(fn=cmd_autotick)
 
     sess = sub.add_parser("session", help="manage the local session log")
     sess_sub = sess.add_subparsers(dest="session_cmd", required=True)

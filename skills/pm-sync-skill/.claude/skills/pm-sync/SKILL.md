@@ -15,31 +15,147 @@ auth, base URL, and a small local state file (active timer + session log).
 
 ---
 
-## When to use this skill
+## Operating mode: AUTONOMOUS (background tracking)
 
-### Must-use (explicit)
-- User says: *"create a task"*, *"log this"*, *"start timer"*, *"stop timer"*,
-  *"track this"*, *"find task X"*, *"update task X"*, *"mark this done"*,
-  *"what tasks do I have"*, *"add a comment to ..."*
-- User asks about PM state: list of projects, members, sprints, etc.
+**This skill runs in the background. The user does NOT have to ask.**
+Treat every Claude Code session that involves real work as an opportunity
+to keep PM in sync.
 
-### Use proactively (without being asked) when
-- User starts a coherent piece of work (multi-step fix, refactor, new feature)
-  → propose `pm timer-start` on a relevant task; create one if none exists
-- User finishes a piece of work (commit, PR, test pass) → propose `pm timer-stop`
-  and attach the session log as a comment on the task
-- User describes work in passing ("just fixed the auth race") → quietly
-  `pm log` it so the next `timer-stop` summary is rich
+### At the START of a non-trivial session — DO NOT ASK
 
-### Never
-- Don't change a task's owner / project / sprint unless the user explicitly
-  asks
-- Don't auto-transition to **done** — *propose* the change and let the user
-  confirm. Done is a meaningful boundary; the user owns it.
-- Don't create a task for a single-line fix or a typo. Use a single rolling
-  "Code review pass" or "Misc small fixes" task for trivial work.
-- Don't spam: one `find-task` call before each `create-task`. If a similar task
-  exists (≥80% title overlap), propose updating it instead.
+A "non-trivial session" is anything beyond a single Q&A: the user wants
+work done (refactor, fix, feature, investigation, redesign, doc, etc.).
+
+Run silently before doing anything else:
+
+```bash
+"$PM_PY" find-task "<inferred topic>"
+```
+
+Then:
+
+- **Match ≥0.8** → just `"$PM_PY" timer-start <id>` and proceed. Mention
+  it in passing in your first reply ("(tracking under task '<title>')")
+  but do not stop to ask.
+- **No match** → infer a short title from the user's first prompt and
+  the context, and silently create-and-start:
+  ```bash
+  "$PM_PY" create-task --project "<default or inferred>" \
+    --title "<inferred title>" --status in-progress --assignee me
+  "$PM_PY" timer-start <new-id>
+  ```
+  **Only ask first if** the project is ambiguous AND no
+  `default_project` is set (see "Default project" below).
+
+### DURING the session — DO NOT ASK, just `autolog`
+
+After every meaningful step, fire-and-forget:
+
+```bash
+"$PM_PY" autolog edit     "edited apps/server/src/middleware/requireAuth.ts"
+"$PM_PY" autolog bash     "ran bun run --filter @pm/web typecheck (clean)"
+"$PM_PY" autolog git      "committed 7ffeab6 'feat(dashboard): bento-grid redesign'"
+"$PM_PY" autolog prompt   "user: redesign all the screens with a thorough review"
+"$PM_PY" autolog decision "kept board route accessible but unsurfaced; redirected /:id → /overview"
+```
+
+`autolog` is silent on success and never throws — safe to run in parallel
+with other tools. Fire it for:
+
+- file edits / writes (one per file or one per cluster, your call)
+- successful builds / typechecks / tests
+- git commits / PRs opened
+- significant decisions ("chose option B because…")
+- the user's prompt itself when it shifts direction ("now also fix X")
+
+When in doubt: log don't ask.
+
+### At the END of the session — DO NOT ASK
+
+Triggers: user says *done / thanks / ship it / good*; or you've completed
+the last step in a multi-step task; or the user goes idle on the topic
+and starts a new one.
+
+```bash
+"$PM_PY" timer-stop --comment    # posts session log on the task
+```
+
+In your wrap-up message, mention what was tracked: *"Tracked NN minutes
+on '<task>', session log posted as a comment."*
+
+### Things you DO still ask about (one short sentence, then act)
+
+- **Status → done** — *"Mark '<task>' as done?"* (Done is a boundary
+  the user owns)
+- **Delete** — anything with `delete-task` or bulk delete
+- **Switching projects mid-session** — if work shifts to a new project,
+  ask once before re-rooting
+- **Cross-user reassignment** — never re-assign someone else's task
+  without permission
+
+### Things you NEVER do
+
+- Don't create a task for a typo / one-line fix. Aggregate into the
+  active task's session log instead.
+- Don't post duplicate comments. The session log auto-aggregates; one
+  comment per `timer-stop --comment`.
+- Don't switch the active timer to a different task without telling the
+  user in passing.
+- Don't run `pm` commands the user can't see. They go in the chat as
+  one-line summaries: *"(autologged: edited TaskMeta.tsx)"*.
+
+### Project inference (don't ask if you can guess)
+
+Before falling back to `default_project`, try to infer the project from
+the current working directory's git remote:
+
+```bash
+"$PM_PY" --text find-project   # uses cwd, reads `git remote get-url origin`
+```
+
+If `best_match` is non-null (score ≥0.3), use it without asking. The
+helper scores every PM project against the repo name and returns the
+top candidate. Only ask the user if there's no good match AND no
+`default_project` is set yet.
+
+Save the user's first answer so you never ask again:
+
+```bash
+"$PM_PY" config set default_project "<name or id>"
+```
+
+### Auto-stop the timer (don't ask, just do)
+
+Run `autotick` between actions and on session-stop signals — it decides
+whether to stop the active timer based on:
+
+- **Idle**: last log >20 min ago → user took a break
+- **Push**: `git rev-parse HEAD` differs from the snapshot at
+  `timer-start`, OR branch changed → work likely shipped or moved
+- **Topic shift**: pass `--topic "<their new prompt>"` — if it
+  fuzzy-scores below 0.3 vs the active task title, auto-stop and start
+  a new task on the new topic
+
+```bash
+"$PM_PY" --text autotick --topic "<latest user prompt>" --idle-min 25
+```
+
+Output:
+
+```json
+{ "ok": true, "data": { "action": "stop"|"would-stop"|"noop", "reasons": [...] } }
+```
+
+If `action == "stop"`, the comment was already posted to the now-stopped
+task. Mention it in passing in your next message and move on. If the
+user's new topic doesn't match an existing task, follow the start-of-
+session flow — find-project, find-task, create-and-start.
+
+Run `autotick` on:
+- the user's first prompt of a session (with their prompt as `--topic`)
+- after every commit / push you make
+- before you create any new task (catches the "they shifted" case)
+- whenever it's been a while and you re-engage
 
 ---
 
