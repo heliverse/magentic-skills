@@ -1,0 +1,649 @@
+#!/usr/bin/env python3
+"""
+Magentic PM CLI for the pm-tracker Claude skill.
+
+Zero deps (urllib only). Stores config + session state in ~/.config/magentic-pm/.
+
+Auth: shared API key (the org's INTELLIGENCE_API_KEY) + user email in
+X-Acting-As, so activity is attributed to the calling user even though the
+key is shared.
+"""
+
+from __future__ import annotations
+
+import argparse
+import getpass
+import json
+import os
+import sys
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any, Iterable
+
+# ── paths ────────────────────────────────────────────────────────────────────
+
+CONFIG_DIR = Path(os.environ.get("MAGENTIC_PM_HOME", str(Path.home() / ".config" / "magentic-pm")))
+CONFIG_PATH = CONFIG_DIR / "config.json"
+SESSION_PATH = CONFIG_DIR / "session.json"
+
+DEFAULT_BASE_URL = "https://pm.apps.magentic.in"
+
+
+def _ensure_config_dir() -> None:
+    CONFIG_DIR.mkdir(parents=True, exist_ok=True)
+    try:
+        os.chmod(CONFIG_DIR, 0o700)
+    except Exception:
+        pass
+
+
+def _load_json(path: Path, default: Any) -> Any:
+    if not path.exists():
+        return default
+    try:
+        return json.loads(path.read_text())
+    except Exception:
+        return default
+
+
+def _save_json(path: Path, data: Any, *, secret: bool = False) -> None:
+    _ensure_config_dir()
+    path.write_text(json.dumps(data, indent=2, sort_keys=True))
+    if secret:
+        try:
+            os.chmod(path, 0o600)
+        except Exception:
+            pass
+
+
+# ── output ───────────────────────────────────────────────────────────────────
+
+def emit_ok(data: Any, text: str | None = None, as_text: bool = False) -> None:
+    if as_text:
+        if text is not None:
+            print(text)
+        else:
+            print(json.dumps(data, indent=2, default=str))
+    else:
+        print(json.dumps({"ok": True, "data": data}, default=str))
+
+
+def emit_err(msg: str, *, code: int = 1, as_text: bool = False) -> None:
+    if as_text:
+        print(f"error: {msg}", file=sys.stderr)
+    else:
+        print(json.dumps({"ok": False, "error": msg}))
+    sys.exit(code)
+
+
+# ── http ─────────────────────────────────────────────────────────────────────
+
+def _config() -> dict[str, str]:
+    cfg = _load_json(CONFIG_PATH, {})
+    if not cfg:
+        emit_err("not configured — run `pm setup` first")
+    for k in ("base_url", "api_key", "email"):
+        if not cfg.get(k):
+            emit_err(f"config missing `{k}` — run `pm setup` again")
+    return cfg
+
+
+def _request(method: str, path: str, *, body: Any = None, query: dict | None = None) -> Any:
+    cfg = _config()
+    url = cfg["base_url"].rstrip("/") + path
+    if query:
+        clean = {k: v for k, v in query.items() if v is not None}
+        if clean:
+            url += "?" + urllib.parse.urlencode(clean)
+    data = json.dumps(body).encode() if body is not None else None
+    req = urllib.request.Request(
+        url,
+        data=data,
+        method=method,
+        headers={
+            "Content-Type": "application/json",
+            "Accept": "application/json",
+            "X-API-Key": cfg["api_key"],
+            "X-Acting-As": cfg["email"],
+            "User-Agent": "magentic-pm-tracker/0.1.0 (claude-skill)",
+        },
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=20) as resp:
+            raw = resp.read().decode() or ""
+            if not raw:
+                return None
+            return json.loads(raw)
+    except urllib.error.HTTPError as e:
+        try:
+            err = json.loads(e.read().decode() or "{}")
+            msg = err.get("error") or str(err)
+        except Exception:
+            msg = str(e)
+        emit_err(f"HTTP {e.code} {method} {path} — {msg}", code=2)
+    except urllib.error.URLError as e:
+        emit_err(f"network error: {e.reason}", code=3)
+
+
+# ── helpers ──────────────────────────────────────────────────────────────────
+
+def _resolve_project(value: str) -> str:
+    """Accept a UUID or a project name; return UUID."""
+    if _looks_like_uuid(value):
+        return value
+    spaces = _request("GET", "/api/spaces") or []
+    for space in spaces:
+        sid = space["id"]
+        proj = _request("GET", f"/api/projects", query={"spaceId": sid}) or []
+        for p in proj:
+            if p["name"].lower() == value.lower():
+                return p["id"]
+    emit_err(f"project not found: {value}")
+
+
+def _resolve_assignee(value: str | None) -> str | None:
+    if value is None:
+        return None
+    if value == "me":
+        me = _request("GET", "/api/users/me") if False else None  # endpoint may not exist
+        # Fallback: use email from config
+        cfg = _config()
+        users = _request("GET", "/api/users") or []
+        for u in users:
+            if u["email"].lower() == cfg["email"].lower():
+                return u["id"]
+        return None
+    if _looks_like_uuid(value):
+        return value
+    if "@" in value:
+        users = _request("GET", "/api/users") or []
+        for u in users:
+            if u["email"].lower() == value.lower():
+                return u["id"]
+        emit_err(f"user not found by email: {value}")
+    return value  # assume id
+
+
+def _resolve_named(value: str | None, items: list[dict], field: str = "name") -> str | None:
+    if value is None:
+        return None
+    if _looks_like_uuid(value):
+        return value
+    for it in items:
+        if str(it.get(field, "")).lower() == value.lower():
+            return it["id"]
+    emit_err(f"not found: {value}")
+
+
+def _looks_like_uuid(s: str) -> bool:
+    return len(s) == 36 and s.count("-") == 4
+
+
+def _now_iso() -> str:
+    return datetime.now(timezone.utc).isoformat()
+
+
+def _fuzzy_score(query: str, title: str) -> float:
+    q = query.lower().strip()
+    t = title.lower().strip()
+    if not q or not t:
+        return 0.0
+    if q == t:
+        return 1.0
+    if q in t:
+        return 0.85
+    qw = set(q.split())
+    tw = set(t.split())
+    if not qw or not tw:
+        return 0.0
+    overlap = len(qw & tw)
+    return overlap / max(len(qw), len(tw))
+
+
+# ── commands: setup / whoami ─────────────────────────────────────────────────
+
+def cmd_setup(args: argparse.Namespace) -> None:
+    _ensure_config_dir()
+    existing = _load_json(CONFIG_PATH, {})
+    print("Magentic PM tracker — setup", file=sys.stderr)
+    base_url = input(f"  Base URL [{existing.get('base_url') or DEFAULT_BASE_URL}]: ").strip() \
+        or existing.get("base_url") or DEFAULT_BASE_URL
+    email = input(f"  Your PM email [{existing.get('email') or ''}]: ").strip() or existing.get("email", "")
+    if not email:
+        emit_err("email is required", as_text=True)
+    api_key = getpass.getpass(
+        f"  API key (shared org key, hidden) [{'<unchanged>' if existing.get('api_key') else 'required'}]: ",
+    ).strip()
+    if not api_key:
+        api_key = existing.get("api_key", "")
+    if not api_key:
+        emit_err("api_key is required", as_text=True)
+
+    cfg = {"base_url": base_url, "email": email, "api_key": api_key}
+    _save_json(CONFIG_PATH, cfg, secret=True)
+    print("✔ saved config to", CONFIG_PATH, file=sys.stderr)
+
+    # Quick verify
+    try:
+        users = _request("GET", "/api/users") or []
+        me = next((u for u in users if u["email"].lower() == email.lower()), None)
+        if me:
+            print(f"✔ authenticated as {me['name']} <{me['email']}> ({me.get('role','member')})", file=sys.stderr)
+        else:
+            print("⚠ key works but no user found with that email — actions will fall back to admin", file=sys.stderr)
+    except SystemExit:
+        raise
+    except Exception as e:
+        print(f"⚠ verify failed: {e}", file=sys.stderr)
+
+    emit_ok({"configured": True})
+
+
+def cmd_whoami(args: argparse.Namespace) -> None:
+    cfg = _config()
+    users = _request("GET", "/api/users") or []
+    me = next((u for u in users if u["email"].lower() == cfg["email"].lower()), None)
+    if not me:
+        emit_err(f"no PM user with email {cfg['email']}", code=4)
+    emit_ok(me, text=f"{me['name']} <{me['email']}> ({me.get('role','member')})", as_text=args.text)
+
+
+# ── commands: discovery ──────────────────────────────────────────────────────
+
+def cmd_projects(args: argparse.Namespace) -> None:
+    spaces = _request("GET", "/api/spaces") or []
+    out = []
+    for s in spaces:
+        projects = _request("GET", "/api/projects", query={"spaceId": s["id"]}) or []
+        for p in projects:
+            out.append({"id": p["id"], "name": p["name"], "space": s["name"], "spaceId": s["id"], "color": p.get("color")})
+    if args.text:
+        for p in out:
+            print(f"  {p['id']}  {p['space']:>20s} / {p['name']}")
+        return
+    emit_ok(out, as_text=False)
+
+
+def cmd_members(args: argparse.Namespace) -> None:
+    pid = _resolve_project(args.project)
+    proj = _request("GET", f"/api/projects/{pid}") or {}
+    members = _request("GET", f"/api/spaces/{proj['spaceId']}/members") or []
+    out = [{"id": m["user"]["id"], "name": m["user"]["name"], "email": m["user"]["email"], "role": m["role"]} for m in members]
+    if args.text:
+        for m in out:
+            print(f"  {m['email']:>30s}  {m['role']:>8s}  {m['name']}")
+        return
+    emit_ok(out)
+
+
+def cmd_sprints(args: argparse.Namespace) -> None:
+    pid = _resolve_project(args.project)
+    sprints = _request("GET", "/api/sprints", query={"projectId": pid}) or []
+    out = [{"id": s["id"], "name": s["name"], "status": s["status"], "startDate": s.get("startDate"), "endDate": s.get("endDate")} for s in sprints]
+    if args.text:
+        for s in out:
+            print(f"  {s['status']:>9s}  {s['name']}  ({s['startDate'] or '?'} → {s['endDate'] or '?'})")
+        return
+    emit_ok(out)
+
+
+def cmd_epics(args: argparse.Namespace) -> None:
+    pid = _resolve_project(args.project)
+    epics = _request("GET", "/api/epics", query={"projectId": pid}) or []
+    out = [{"id": e["id"], "name": e["name"], "color": e.get("color")} for e in epics]
+    if args.text:
+        for e in out:
+            print(f"  {e['name']}")
+        return
+    emit_ok(out)
+
+
+# ── commands: tasks ──────────────────────────────────────────────────────────
+
+def cmd_tasks(args: argparse.Namespace) -> None:
+    if args.mine:
+        tasks = _request("GET", "/api/tasks/mine", query={"status": args.status}) or []
+    elif args.project:
+        pid = _resolve_project(args.project)
+        tasks = _request("GET", "/api/tasks", query={"projectId": pid, "status": args.status}) or []
+    else:
+        tasks = _request("GET", "/api/tasks/all", query={"status": args.status}) or []
+    out = []
+    for t in tasks:
+        out.append({
+            "id": t["id"],
+            "title": t["title"],
+            "status": t["status"],
+            "priority": t.get("priority"),
+            "due": t.get("dueDate"),
+            "assigneeId": t.get("assigneeId"),
+            "project": (t.get("project") or {}).get("name"),
+        })
+    if args.text:
+        for t in out:
+            due = t["due"] or "—"
+            print(f"  [{t['status']:>11s}] {t['title']:<50s}  {due:>10s}  {t['id']}")
+        return
+    emit_ok(out)
+
+
+def cmd_find_task(args: argparse.Namespace) -> None:
+    if args.project:
+        pid = _resolve_project(args.project)
+        tasks = _request("GET", "/api/tasks", query={"projectId": pid}) or []
+    else:
+        tasks = _request("GET", "/api/tasks/all") or []
+    scored = sorted(
+        ({"score": _fuzzy_score(args.query, t["title"]), "task": t} for t in tasks),
+        key=lambda r: -r["score"],
+    )
+    top = [r for r in scored if r["score"] > 0][:5]
+    out = [{
+        "id": r["task"]["id"],
+        "title": r["task"]["title"],
+        "status": r["task"]["status"],
+        "score": round(r["score"], 2),
+        "project": (r["task"].get("project") or {}).get("name"),
+    } for r in top]
+    if args.text:
+        if not out:
+            print("  (no matches)")
+        for t in out:
+            print(f"  {t['score']:.2f}  [{t['status']:>11s}] {t['title']}  ({t['id']})")
+        return
+    emit_ok(out)
+
+
+def cmd_task(args: argparse.Namespace) -> None:
+    t = _request("GET", f"/api/tasks/{args.id}")
+    if args.text:
+        print(json.dumps(t, indent=2, default=str))
+        return
+    emit_ok(t)
+
+
+def cmd_create_task(args: argparse.Namespace) -> None:
+    pid = _resolve_project(args.project)
+    sprint_id = None
+    if args.sprint:
+        sprints = _request("GET", "/api/sprints", query={"projectId": pid}) or []
+        sprint_id = _resolve_named(args.sprint, sprints)
+    epic_id = None
+    if args.epic:
+        epics = _request("GET", "/api/epics", query={"projectId": pid}) or []
+        epic_id = _resolve_named(args.epic, epics)
+    body: dict[str, Any] = {
+        "projectId": pid,
+        "title": args.title,
+        "status": args.status or "todo",
+        "priority": args.priority or "medium",
+    }
+    if args.assignee:
+        aid = _resolve_assignee(args.assignee)
+        if aid: body["assigneeId"] = aid
+    if sprint_id: body["sprintId"] = sprint_id
+    if epic_id: body["epicId"] = epic_id
+    if args.due: body["dueDate"] = args.due
+    if args.start: body["startDate"] = args.start
+    if args.points is not None: body["storyPoints"] = args.points
+    if args.description: body["description"] = args.description
+
+    task = _request("POST", "/api/tasks", body=body)
+    emit_ok(task, text=f"created task {task['id']} — {task['title']}", as_text=args.text)
+
+
+def cmd_update_task(args: argparse.Namespace) -> None:
+    body: dict[str, Any] = {}
+    if args.title is not None: body["title"] = args.title
+    if args.status is not None: body["status"] = args.status
+    if args.priority is not None: body["priority"] = args.priority
+    if args.due is not None: body["dueDate"] = args.due or None
+    if args.start is not None: body["startDate"] = args.start or None
+    if args.points is not None: body["storyPoints"] = args.points
+    if args.description is not None: body["description"] = args.description
+    if args.assignee is not None:
+        body["assigneeId"] = _resolve_assignee(args.assignee) if args.assignee else None
+    if args.sprint is not None:
+        if args.sprint == "":
+            body["sprintId"] = None
+        else:
+            t = _request("GET", f"/api/tasks/{args.id}") or {}
+            sprints = _request("GET", "/api/sprints", query={"projectId": t["projectId"]}) or []
+            body["sprintId"] = _resolve_named(args.sprint, sprints)
+    if args.epic is not None:
+        if args.epic == "":
+            body["epicId"] = None
+        else:
+            t = _request("GET", f"/api/tasks/{args.id}") or {}
+            epics = _request("GET", "/api/epics", query={"projectId": t["projectId"]}) or []
+            body["epicId"] = _resolve_named(args.epic, epics)
+
+    if not body:
+        emit_err("no fields to update")
+    task = _request("PATCH", f"/api/tasks/{args.id}", body=body)
+    emit_ok(task, text=f"updated {args.id}", as_text=args.text)
+
+
+def cmd_comment(args: argparse.Namespace) -> None:
+    out = _request("POST", f"/api/tasks/{args.id}/comments", body={"text": args.text_body})
+    emit_ok(out, text=f"commented on {args.id}", as_text=args.text)
+
+
+def cmd_delete_task(args: argparse.Namespace) -> None:
+    _request("DELETE", f"/api/tasks/{args.id}")
+    emit_ok({"deleted": args.id}, text=f"deleted {args.id}", as_text=args.text)
+
+
+# ── commands: timer ──────────────────────────────────────────────────────────
+
+def _session() -> dict[str, Any]:
+    return _load_json(SESSION_PATH, {"active": None, "log": []})
+
+
+def _save_session(s: dict[str, Any]) -> None:
+    _save_json(SESSION_PATH, s)
+
+
+def cmd_timer_start(args: argparse.Namespace) -> None:
+    sess = _session()
+    if sess.get("active"):
+        emit_err(f"a timer is already running for task {sess['active']['taskId']} — stop it first")
+    task = _request("GET", f"/api/tasks/{args.task}")
+    started_at = _now_iso()
+    entry = _request("POST", "/api/time-entries", body={
+        "taskId": args.task,
+        "startedAt": started_at,
+    })
+    sess["active"] = {
+        "taskId": args.task,
+        "taskTitle": task.get("title"),
+        "entryId": entry["id"],
+        "startedAt": started_at,
+        "log": [],  # log entries since timer-start
+    }
+    _save_session(sess)
+    emit_ok(sess["active"], text=f"⏱  started on \"{task.get('title')}\"", as_text=args.text)
+
+
+def cmd_timer_stop(args: argparse.Namespace) -> None:
+    sess = _session()
+    active = sess.get("active")
+    if not active:
+        emit_err("no active timer")
+    started = datetime.fromisoformat(active["startedAt"].replace("Z", "+00:00"))
+    ended = datetime.now(timezone.utc)
+    minutes = max(1, round((ended - started).total_seconds() / 60))
+    _request("PATCH", f"/api/time-entries/{active['entryId']}", body={
+        "endedAt": ended.isoformat(),
+    })
+    summary_text = None
+    if args.comment:
+        notes = active.get("log", [])
+        if notes:
+            summary_text = f"⏱ {minutes}m on this task. Session log:\n\n" + "\n".join(f"- {n['text']}" for n in notes)
+        else:
+            summary_text = f"⏱ {minutes}m on this task."
+        try:
+            _request("POST", f"/api/tasks/{active['taskId']}/comments", body={"text": summary_text})
+        except SystemExit:
+            pass  # already emitted err
+    sess["active"] = None
+    _save_session(sess)
+    emit_ok(
+        {"taskId": active["taskId"], "minutes": minutes, "comment_posted": bool(summary_text)},
+        text=f"⏹  stopped — logged {minutes}m on \"{active['taskTitle']}\"",
+        as_text=args.text,
+    )
+
+
+def cmd_timer_status(args: argparse.Namespace) -> None:
+    sess = _session()
+    active = sess.get("active")
+    if not active:
+        emit_ok(None, text="(no active timer)", as_text=args.text)
+        return
+    started = datetime.fromisoformat(active["startedAt"].replace("Z", "+00:00"))
+    minutes = round((datetime.now(timezone.utc) - started).total_seconds() / 60)
+    out = {**active, "elapsed_minutes": minutes}
+    emit_ok(out, text=f"⏱  {minutes}m on \"{active['taskTitle']}\" (since {active['startedAt']})", as_text=args.text)
+
+
+# ── commands: session log ────────────────────────────────────────────────────
+
+def cmd_log(args: argparse.Namespace) -> None:
+    sess = _session()
+    entry = {"ts": _now_iso(), "text": args.text_body}
+    if sess.get("active"):
+        sess["active"].setdefault("log", []).append(entry)
+    sess.setdefault("log", []).append(entry)
+    _save_session(sess)
+    emit_ok(entry, text=f"logged: {args.text_body}", as_text=args.text)
+
+
+def cmd_session_show(args: argparse.Namespace) -> None:
+    sess = _session()
+    if args.text:
+        if sess.get("active"):
+            print(f"Active timer: {sess['active']['taskTitle']} ({sess['active']['entryId']})")
+            for n in sess["active"].get("log", []):
+                print(f"  [{n['ts']}] {n['text']}")
+        else:
+            print("(no active timer)")
+        if sess.get("log"):
+            print("\nGlobal session log:")
+            for n in sess["log"][-20:]:
+                print(f"  [{n['ts']}] {n['text']}")
+        return
+    emit_ok(sess)
+
+
+def cmd_session_clear(args: argparse.Namespace) -> None:
+    sess = _session()
+    sess["log"] = []
+    if sess.get("active"):
+        sess["active"]["log"] = []
+    _save_session(sess)
+    emit_ok({"cleared": True})
+
+
+# ── argparse ─────────────────────────────────────────────────────────────────
+
+def build_parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(prog="pm", description="Magentic PM tracker CLI")
+    p.add_argument("--text", action="store_true", help="human-readable output (default is JSON)")
+    sub = p.add_subparsers(dest="cmd", required=True)
+
+    sub.add_parser("setup", help="interactive auth setup").set_defaults(fn=cmd_setup)
+    sub.add_parser("whoami", help="verify auth").set_defaults(fn=cmd_whoami)
+
+    sub.add_parser("projects", help="list projects").set_defaults(fn=cmd_projects)
+    sp = sub.add_parser("members", help="list space members for a project"); sp.add_argument("--project", required=True); sp.set_defaults(fn=cmd_members)
+    sp = sub.add_parser("sprints", help="list sprints for a project"); sp.add_argument("--project", required=True); sp.set_defaults(fn=cmd_sprints)
+    sp = sub.add_parser("epics", help="list epics for a project"); sp.add_argument("--project", required=True); sp.set_defaults(fn=cmd_epics)
+
+    sp = sub.add_parser("tasks", help="list tasks")
+    sp.add_argument("--mine", action="store_true")
+    sp.add_argument("--project")
+    sp.add_argument("--status")
+    sp.set_defaults(fn=cmd_tasks)
+
+    sp = sub.add_parser("find-task", help="fuzzy find by title")
+    sp.add_argument("query")
+    sp.add_argument("--project")
+    sp.set_defaults(fn=cmd_find_task)
+
+    sp = sub.add_parser("task", help="show task details")
+    sp.add_argument("id")
+    sp.set_defaults(fn=cmd_task)
+
+    sp = sub.add_parser("create-task", help="create a task")
+    sp.add_argument("--project", required=True)
+    sp.add_argument("--title", required=True)
+    sp.add_argument("--status")
+    sp.add_argument("--priority")
+    sp.add_argument("--assignee", help="email | 'me' | id")
+    sp.add_argument("--sprint")
+    sp.add_argument("--epic")
+    sp.add_argument("--due")
+    sp.add_argument("--start")
+    sp.add_argument("--points", type=int)
+    sp.add_argument("--description")
+    sp.set_defaults(fn=cmd_create_task)
+
+    sp = sub.add_parser("update-task", help="update a task")
+    sp.add_argument("id")
+    sp.add_argument("--title")
+    sp.add_argument("--status")
+    sp.add_argument("--priority")
+    sp.add_argument("--assignee")
+    sp.add_argument("--sprint")
+    sp.add_argument("--epic")
+    sp.add_argument("--due")
+    sp.add_argument("--start")
+    sp.add_argument("--points", type=int)
+    sp.add_argument("--description")
+    sp.set_defaults(fn=cmd_update_task)
+
+    sp = sub.add_parser("comment", help="post a comment on a task")
+    sp.add_argument("id")
+    sp.add_argument("text_body", metavar="text")
+    sp.set_defaults(fn=cmd_comment)
+
+    sp = sub.add_parser("delete-task", help="delete a task (admin only)")
+    sp.add_argument("id")
+    sp.set_defaults(fn=cmd_delete_task)
+
+    sp = sub.add_parser("timer-start", help="start a timer on a task")
+    sp.add_argument("task")
+    sp.set_defaults(fn=cmd_timer_start)
+
+    sp = sub.add_parser("timer-stop", help="stop the active timer")
+    sp.add_argument("--comment", action="store_true", help="post the session log as a task comment")
+    sp.set_defaults(fn=cmd_timer_stop)
+
+    sub.add_parser("timer-status", help="show the active timer").set_defaults(fn=cmd_timer_status)
+
+    sp = sub.add_parser("log", help="append a note to the session log")
+    sp.add_argument("text_body", metavar="text")
+    sp.set_defaults(fn=cmd_log)
+
+    sess = sub.add_parser("session", help="manage the local session log")
+    sess_sub = sess.add_subparsers(dest="session_cmd", required=True)
+    sess_sub.add_parser("show").set_defaults(fn=cmd_session_show)
+    sess_sub.add_parser("clear").set_defaults(fn=cmd_session_clear)
+
+    return p
+
+
+def main(argv: Iterable[str] | None = None) -> None:
+    p = build_parser()
+    args = p.parse_args(argv)
+    args.fn(args)
+
+
+if __name__ == "__main__":
+    main()

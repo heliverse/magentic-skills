@@ -1,0 +1,32 @@
+{
+  "name": "magentic-skills",
+  "id": "magentic-skills",
+  "owner": {
+    "name": "MagenticIn"
+  },
+  "metadata": {
+    "description": "Magentic AI internal Claude Code skills — productivity tooling, integrations, and ops helpers shared across the org.",
+    "version": "0.1.0"
+  },
+  "plugins": [
+    {
+      "name": "pm-sync-skill",
+      "source": "./skills/pm-sync-skill",
+      "description": "Magentic PM sync. Find / create / update tasks, start and stop timers, and log what you're working on — all from inside Claude Code. Auto-attributes activity to the calling user via X-Acting-As.",
+      "version": "0.1.0",
+      "author": {
+        "name": "Magentic AI"
+      },
+      "keywords": [
+        "pm",
+        "project-management",
+        "magentic",
+        "tasks",
+        "timer",
+        "activity-tracking"
+      ],
+      "category": "productivity",
+      "strict": false
+    }
+  ]
+}
