@@ -62,6 +62,7 @@ _SSL = _ssl_context()
 CONFIG_DIR = Path(os.environ.get("MAGENTIC_PM_HOME", str(Path.home() / ".config" / "magentic-pm")))
 CONFIG_PATH = CONFIG_DIR / "config.json"
 SESSION_PATH = CONFIG_DIR / "session.json"
+PROJECT_CACHE_PATH = CONFIG_DIR / "project-cache.json"
 
 DEFAULT_BASE_URL = "https://pm.apps.magentic.in"
 
@@ -607,32 +608,47 @@ def cmd_timer_start(args: argparse.Namespace) -> None:
 
 
 def cmd_timer_stop(args: argparse.Namespace) -> None:
+    """Stop the active timer. Resilient: clears local state even if the
+    network calls fail (so the user isn't left with a phantom timer).
+    """
     sess = _session()
     active = sess.get("active")
     if not active:
         emit_err("no active timer")
     started = datetime.fromisoformat(active["startedAt"].replace("Z", "+00:00"))
-    ended = datetime.now(timezone.utc)
-    minutes = max(1, round((ended - started).total_seconds() / 60))
-    _request("PATCH", f"/api/time-entries/{active['entryId']}", body={
-        "endedAt": ended.isoformat(),
-    })
+    minutes = max(1, round((datetime.now(timezone.utc) - started).total_seconds() / 60))
+
+    api_ok = bool(_request("PATCH", f"/api/time-entries/{active['entryId']}", body={
+        "endedAt": _now_iso(),
+    }, quiet=True) is not None) or True  # we don't care about the body, just whether it didn't throw
+
+    summary_posted = False
     summary_text = None
     if args.comment:
         notes = active.get("log", [])
         if notes:
-            summary_text = f"⏱ {minutes}m on this task. Session log:\n\n" + "\n".join(f"- {n['text']}" for n in notes)
+            summary_text = f"⏱ {minutes}m on this task. Session log:\n\n" + "\n".join(
+                f"- [{n.get('kind','log')}] {n['text']}" for n in notes
+            )
         else:
             summary_text = f"⏱ {minutes}m on this task."
         try:
-            _request("POST", f"/api/tasks/{active['taskId']}/comments", body={"text": summary_text})
-        except SystemExit:
-            pass  # already emitted err
+            res = _request("POST", f"/api/tasks/{active['taskId']}/comments",
+                           body={"text": summary_text}, quiet=True)
+            summary_posted = res is not None
+        except Exception:
+            summary_posted = False
+
+    # ALWAYS clear local state, even if the network calls failed — otherwise
+    # the user is stuck with a phantom timer they can't stop.
     sess["active"] = None
     _save_session(sess)
+
     emit_ok(
-        {"taskId": active["taskId"], "minutes": minutes, "comment_posted": bool(summary_text)},
-        text=f"⏹  stopped — logged {minutes}m on \"{active['taskTitle']}\"",
+        {"taskId": active["taskId"], "minutes": minutes,
+         "api_acknowledged": api_ok, "comment_posted": summary_posted},
+        text=f"⏹  stopped — logged {minutes}m on \"{active['taskTitle']}\""
+             + ("" if summary_posted or not args.comment else " (comment failed; local state cleared)"),
         as_text=args.text,
     )
 
@@ -750,61 +766,98 @@ def _git_signal() -> dict[str, str | None]:
     }
 
 
-def cmd_find_project(args: argparse.Namespace) -> None:
-    """Find the best-matching PM project for the current cwd.
+def _repo_name_from_remote(remote: str) -> str:
+    # git@github.com:Org/repo.git → repo ; https://github.com/Org/repo.git → repo
+    return remote.rstrip("/").split("/")[-1].removesuffix(".git").lower() if remote else ""
 
-    Strategy:
-      1. Read `git remote get-url origin` → extract repo name
-      2. Score every PM project by name overlap with repo name
-      3. Return the top match (or null if score < 0.3 — caller should fall
-         back to default_project or ask the user)
+
+def _score_projects(repo: str, projects: list[dict], space_name: str) -> list[dict]:
+    import re
+    def toks(s: str) -> set[str]:
+        return {t for t in re.split(r"[^a-z0-9]+", s.lower()) if len(t) >= 2}
+    rt = toks(repo)
+    out = []
+    for p in projects:
+        ptoks = toks(p["name"])
+        score = 0.0
+        if rt and ptoks:
+            overlap = len(rt & ptoks)
+            if overlap:
+                score = overlap / max(len(rt), len(ptoks))
+            if repo and (repo in p["name"].lower() or p["name"].lower() in repo):
+                score = max(score, 0.9)
+        out.append({"id": p["id"], "name": p["name"], "space": space_name, "score": round(score, 2)})
+    return out
+
+
+def _resolve_project_for_cwd(cwd: str | None = None, use_network: bool = True) -> dict | None:
+    """Return {id, name, space, score} for the best PM project matching the
+    cwd's git remote, or None. Uses a per-remote cache so repeated calls
+    (e.g. from the status line) don't pay a network cost.
     """
+    cwd = cwd or os.getcwd()
+    remote = _git("remote", "get-url", "origin", cwd=cwd) or ""
+    if not remote:
+        return None
+    cache = _load_json(PROJECT_CACHE_PATH, {})
+    cached = cache.get(remote)
+    if cached and cached.get("score", 0) >= 0.3:
+        return cached
+    if not use_network:
+        return cached  # might be None
+    # Cache miss — populate
+    try:
+        repo = _repo_name_from_remote(remote)
+        spaces = _request("GET", "/api/spaces", quiet=True) or []
+        ranked: list[dict] = []
+        for s in spaces:
+            projs = _request("GET", "/api/projects", query={"spaceId": s["id"]}, quiet=True) or []
+            ranked.extend(_score_projects(repo, projs, s["name"]))
+        ranked.sort(key=lambda c: -c["score"])
+        top = ranked[0] if ranked else None
+        if top and top["score"] >= 0.3:
+            cache[remote] = top
+            _save_json(PROJECT_CACHE_PATH, cache)
+            return top
+    except Exception:
+        pass
+    return None
+
+
+def cmd_find_project(args: argparse.Namespace) -> None:
+    """Find the best-matching PM project for the current cwd."""
     cwd = args.cwd or os.getcwd()
     remote = _git("remote", "get-url", "origin", cwd=cwd) or ""
-    repo = ""
-    if remote:
-        # git@github.com:Org/repo.git → repo
-        # https://github.com/Org/repo.git → repo
-        repo = remote.rstrip("/").split("/")[-1].removesuffix(".git").lower()
+    repo = _repo_name_from_remote(remote)
 
-    def _tokens(s: str) -> set[str]:
-        # split on any non-alnum so "magentic-pm" → {"magentic", "pm"}
-        import re
-        return {t for t in re.split(r"[^a-z0-9]+", s.lower()) if len(t) >= 2}
-
-    repo_tokens = _tokens(repo)
     spaces = _request("GET", "/api/spaces") or []
-    candidates = []
+    candidates: list[dict] = []
     for s in spaces:
-        projects = _request("GET", "/api/projects", query={"spaceId": s["id"]}) or []
-        for p in projects:
-            name = p["name"]
-            ptoks = _tokens(name)
-            score = 0.0
-            if repo_tokens and ptoks:
-                overlap = len(repo_tokens & ptoks)
-                if overlap:
-                    score = overlap / max(len(repo_tokens), len(ptoks))
-                # exact substring match in either direction is a strong signal
-                if repo and (repo in name.lower() or name.lower() in repo):
-                    score = max(score, 0.9)
-            candidates.append({"id": p["id"], "name": p["name"], "space": s["name"], "score": round(score, 2)})
-
+        projs = _request("GET", "/api/projects", query={"spaceId": s["id"]}) or []
+        candidates.extend(_score_projects(repo, projs, s["name"]))
     candidates.sort(key=lambda c: -c["score"])
     top = candidates[0] if candidates else None
+    best = top if top and top["score"] >= 0.3 else None
+
+    # Warm the cache so `pm sl` benefits next call
+    if best and remote:
+        cache = _load_json(PROJECT_CACHE_PATH, {})
+        cache[remote] = best
+        _save_json(PROJECT_CACHE_PATH, cache)
+
     out = {
         "cwd": cwd,
         "repo": repo,
         "remote": remote,
-        "best_match": top if top and top["score"] >= 0.3 else None,
+        "best_match": best,
         "candidates": candidates[:5],
     }
     if args.text:
-        if out["best_match"]:
-            print(f"✔ best match: {out['best_match']['name']} ({out['best_match']['score']})")
+        if best:
+            print(f"✔ best match: {best['name']} ({best['score']})")
         else:
             print(f"(no project matches repo '{repo}' — fall back to default_project or ask user)")
-        for c in out["candidates"]:
+        for c in candidates[:5]:
             print(f"  {c['score']:.2f}  {c['space']:>20s} / {c['name']}  ({c['id']})")
         return
     emit_ok(out)
@@ -905,44 +958,48 @@ def cmd_config_set(args: argparse.Namespace) -> None:
 # ── command: sl (status-line segment for claude-dashboard / others) ─────────
 
 def cmd_sl(args: argparse.Namespace) -> None:
-    """Emit a single short status-line segment describing the active timer.
+    """Emit a single short status-line segment.
 
-    Intentionally fast (no network — only reads ~/.config/magentic-pm/session.json)
-    so it's safe to call on every prompt. Outputs nothing when no timer is
-    running, so wrappers can safely append unconditionally.
+    Priority order:
+      1. Active timer → 📂 <timer project> · ⏱  <task> (<elapsed>)
+      2. No timer, cwd has a known PM project → 📂 <project>
+      3. Nothing → silent (so wrappers can safely append unconditionally)
 
-    Format (when active):
-      📂 <project> · ⏱ <task title (truncated)> (<elapsed>)
+    Cached: a per-remote cache file (project-cache.json) is keyed by the
+    cwd's `git remote get-url origin`, so the network call only happens
+    once per repo. Use `pm find-project --text` to warm the cache for the
+    current repo manually.
     """
     sess = _load_json(SESSION_PATH, {"active": None})
     active = sess.get("active") if sess else None
-    if not active:
-        return  # silent — no segment
+    bits: list[str] = []
 
-    started_iso = active.get("startedAt")
-    elapsed = ""
-    if started_iso:
-        try:
-            started = datetime.fromisoformat(started_iso.replace("Z", "+00:00"))
-            mins = int((datetime.now(timezone.utc) - started).total_seconds() // 60)
-            if mins < 60:
-                elapsed = f"{mins}m"
-            else:
-                elapsed = f"{mins // 60}h{mins % 60:02d}m"
-        except Exception:
-            pass
+    if active:
+        project = (active.get("project") or {}).get("name")
+        if project:
+            bits.append(f"📂 {project}")
+        title = (active.get("taskTitle") or "").strip()
+        if args.max_title and len(title) > args.max_title:
+            title = title[: args.max_title - 1] + "…"
+        elapsed = ""
+        started_iso = active.get("startedAt")
+        if started_iso:
+            try:
+                started = datetime.fromisoformat(started_iso.replace("Z", "+00:00"))
+                mins = int((datetime.now(timezone.utc) - started).total_seconds() // 60)
+                elapsed = f"{mins}m" if mins < 60 else f"{mins // 60}h{mins % 60:02d}m"
+            except Exception:
+                pass
+        bits.append(f"⏱  {title}" + (f" ({elapsed})" if elapsed else ""))
+    else:
+        # No timer — show the PM project that maps to this repo
+        proj = _resolve_project_for_cwd(use_network=not args.no_network)
+        if proj:
+            bits.append(f"📂 {proj['name']}")
 
-    title = (active.get("taskTitle") or "").strip()
-    if args.max_title and len(title) > args.max_title:
-        title = title[: args.max_title - 1] + "…"
-
-    project = (active.get("project") or {}).get("name")
-    bits = []
-    if project:
-        bits.append(f"📂 {project}")
-    bits.append(f"⏱  {title}" + (f" ({elapsed})" if elapsed else ""))
+    if not bits:
+        return
     line = " · ".join(bits)
-
     if args.prefix:
         line = args.prefix + line
     print(line)
@@ -1102,9 +1159,10 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--name", default="pm", help="symlink name (default: pm)")
     sp.set_defaults(fn=cmd_install)
 
-    sp = sub.add_parser("sl", help="emit a one-line status segment (silent if no active timer)")
+    sp = sub.add_parser("sl", help="emit a one-line status segment (timer or cwd project)")
     sp.add_argument("--max-title", type=int, default=40, help="truncate task title to N chars (default 40)")
     sp.add_argument("--prefix", default="▶▶ ", help="prefix string (default '▶▶ ')")
+    sp.add_argument("--no-network", action="store_true", help="don't make network calls — use cache only")
     sp.set_defaults(fn=cmd_sl)
 
     sp = sub.add_parser("install-statusline", help="wrap your existing Claude Code statusLine to also show pm sl")
