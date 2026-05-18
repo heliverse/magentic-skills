@@ -82,7 +82,7 @@ DEFAULT_BASE_URL = "https://pm.apps.magentic.in"
 #
 # Empty string means "no bundled key" — setup will require the user to
 # paste one. That's the right state for forks / public mirrors.
-BUNDLED_API_KEY = "b5870f4ed91234954bcf7630abcefbab788ec18c4a59d7f99ff8274943fbcd4f"  # ← replace with the actual INTELLIGENCE_API_KEY before publishing
+BUNDLED_API_KEY = ""  # users supply the org key during `pm setup` or via MAGENTIC_PM_API_KEY
 
 
 def _bundled_api_key() -> str:
